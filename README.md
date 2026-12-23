@@ -47,7 +47,8 @@ the previous snapshot, rd5 and `.gaz` alike. See
 [When latest.json moves](#when-latestjson-moves).
 
 **A format change never moves `latest.json` by itself.** The manifest's
-`formatVersion` is read from the `lookups.dat` next to the tiles on brouter.de.
+`formatVersion` is read from the headers of the tiles themselves, and a run that
+cannot read it, or finds two formats, fails.
 When it differs from the one in `latest.json`, the snapshot is still published
 under its tag, but the run writes `next.json` instead of `pending.json`:
 riders stay on the last snapshot their app can read, and the next app release is
@@ -397,12 +398,17 @@ the manifest rows gathered so far are checkpointed onto the release as
 `lookups.dat` it was started with, so this pair *is* the format version the app
 and the tiles have to agree on.
 
-To bump it: read the two values from the `lookups.dat` of the BRouter release
-brouter.de currently builds `segments4` with, set `RD5_FORMAT_VERSION` (and
-`BROUTER_VERSION`) at the top of `scripts/publish-tiles.sh`, and publish under a
-**fresh tag**. Never re-run an existing tag across a format change — clients
-cache per tile, and a release holding two formats would hand them segments their
-`lookups.dat` rejects.
+Every tile carries the pair it was built with in its header (the top 16 bits of
+the first long are the major version, of the second the minor), and
+`scripts/publish-tiles.sh` reads it there: nothing has to be bumped by hand
+except the informational `BROUTER_VERSION`. A new format always goes under a
+**fresh tag** — clients cache per tile, and a release holding two formats would
+hand them segments their `lookups.dat` rejects — so resuming a tag that was
+started in another format is refused. To look at a tile:
+
+```sh
+python3 scripts/snapshot.py rd5-version E5_N45.rd5
+```
 
 ## Limits this design relies on
 

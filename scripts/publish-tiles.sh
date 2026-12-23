@@ -49,21 +49,14 @@ fi
 TAG="${TAG:-${TAG_PREFIX}$(date -u +%Y%m%d)}"
 WORK_DIR="${WORK_DIR:-$PWD/.tiles}"
 
-# The rd5 on-disk format is identified by the lookup version pair carried in
-# BRouter's misc/profiles2/lookups.dat ("---lookupversion:11" /
-# "---minorversion:2"). BRouter refuses to read a segment whose header version
-# differs from the lookups.dat it was started with, so this pair *is* the format
-# version the app and the tiles must agree on.
-#
-# The pair is read from the lookups.dat published next to the tiles (see
-# detect_format_version), so a bump upstream reaches the manifest on the next
-# run and older apps refuse the tiles instead of misreading them. Set
-# RD5_FORMAT_VERSION explicitly to override; the default is only a fallback for
-# a mirror without the file. Always publish a version change under a FRESH tag:
-# clients cache per tile, and a release holding two formats would hand them
-# segments their lookups.dat rejects. Bump BROUTER_VERSION in the same commit.
-RD5_FORMAT_VERSION_SET="${RD5_FORMAT_VERSION:+1}"
-RD5_FORMAT_VERSION="${RD5_FORMAT_VERSION:-11.2}"
+# The rd5 on-disk format is identified by the lookup version pair of BRouter's
+# misc/profiles2/lookups.dat ("---lookupversion:11" / "---minorversion:2"), and
+# every tile carries the pair it was built with in its header. It is read from
+# there and nowhere else (see detect_format_version): brouter.de publishes no
+# lookups.dat next to the tiles. An app refuses tiles newer than its own pair,
+# so a wrong one here would have it misread them without noticing. Never guess:
+# a run that cannot read the version fails.
+RD5_FORMAT_VERSION=""
 # A format change moves latest.json only on purpose: an app that can read the
 # new format has to be in the stores first, or every rider would be told to
 # update to a version that does not exist yet. Until then the snapshot is
@@ -170,10 +163,15 @@ NOTES
 }
 
 ensure_release() {
-  local tag="$1" shard="$2" of="$3" latest="--latest=false"
+  local tag="$1" shard="$2" of="$3" latest="--latest=false" notes
   # A rehearsal never becomes the release GitHub shows as the latest.
   [ "$shard" = "1" ] && [ "$REHEARSAL" != "1" ] && latest="--latest"
-  if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+  if notes="$(gh release view "$tag" --repo "$GH_REPO" --json body --jq .body 2>/dev/null)"; then
+    # Its notes name the format its tiles are in; the other one needs its own tag.
+    case "$notes" in
+      *"format version $RD5_FORMAT_VERSION)"*) ;;
+      *) die "release $tag was not started in format $RD5_FORMAT_VERSION; publish under a fresh tag" ;;
+    esac
     log "release $tag already exists, resuming into it"
     return 0
   fi
@@ -249,7 +247,7 @@ publish_shard() {
 
   local batch=() batch_bytes=0
   local n_up=0 n_skip=0 n_fail=0
-  local tile bytes idxdate updated dst actual sha content have_size resume
+  local tile bytes idxdate updated dst actual version sha content have_size resume
 
   # The tile list is read on fd 3 so that curl/gh cannot swallow it from stdin.
   while IFS="$TAB" read -r tile bytes idxdate <&3; do
@@ -274,6 +272,12 @@ publish_shard() {
     if [ "$actual" != "$bytes" ]; then
       rm -f "$dst"
       log "$tag: $tile FAIL size mismatch (got $actual, index says $bytes)"
+      n_fail=$(( n_fail + 1 )); continue
+    fi
+    version="$(python3 "$HERE/snapshot.py" rd5-version "$dst" | cut -d' ' -f1)"
+    if [ "$version" != "$RD5_FORMAT_VERSION" ]; then
+      rm -f "$dst"
+      log "$tag: $tile FAIL format version '$version', this snapshot is $RD5_FORMAT_VERSION"
       n_fail=$(( n_fail + 1 )); continue
     fi
     sha="$(sha256sum "$dst" | cut -d' ' -f1)"
@@ -327,24 +331,27 @@ write_pointer() {
 }
 
 # -------------------------------------------------------------------- main ---
-# Reads the version pair out of the lookups.dat next to the tiles.
+# The version pair of the selected tiles, read from the headers of the first,
+# the middle and the last one before anything is published. publish_shard then
+# holds every tile it downloads to it, so a snapshot never mixes two formats,
+# even when brouter.de switches while the run is under way.
 detect_format_version() {
-  [ -n "$RD5_FORMAT_VERSION_SET" ] && return 0
-  local f="$WORK_DIR/lookups.dat" major minor
-  mkdir -p "$WORK_DIR"
-  if ! curl -fsSL --retry 3 --retry-delay 5 --max-time 120 -A "$USER_AGENT" \
-        "${SEGMENTS_URL%/}/lookups.dat" -o "$f"; then
-    log "WARN no lookups.dat on the mirror; formatVersion stays $RD5_FORMAT_VERSION"
-    return 0
-  fi
-  major="$(sed -n 's/^---lookupversion:[[:space:]]*//p' "$f" | head -1 | tr -d '[:space:]')"
-  minor="$(sed -n 's/^---minorversion:[[:space:]]*//p' "$f" | head -1 | tr -d '[:space:]')"
-  if [ -n "$major" ] && [ -n "$minor" ]; then
-    RD5_FORMAT_VERSION="$major.$minor"
-    log "rd5 format version $RD5_FORMAT_VERSION (from lookups.dat)"
-  else
-    log "WARN lookups.dat has no version header; formatVersion stays $RD5_FORMAT_VERSION"
-  fi
+  local n line tile version f="$WORK_DIR/header.rd5"
+  n="$(wc -l < "$WORK_DIR/selected.tsv")"
+  for line in 1 $(( (n + 1) / 2 )) "$n"; do
+    tile="$(sed -n "${line}p" "$WORK_DIR/selected.tsv" | cut -f1)"
+    rm -f "$f"
+    curl -fsSL --retry 3 --retry-delay 5 --max-time 120 -r 0-199 \
+      -A "$USER_AGENT" "$SEGMENTS_URL$tile.rd5" -o "$f" </dev/null \
+      || die "could not fetch the header of $tile.rd5"
+    version="$(python3 "$HERE/snapshot.py" rd5-version "$f" | cut -d' ' -f1)"
+    [ -n "$version" ] || die "$tile.rd5 has no readable format version"
+    [ -n "$RD5_FORMAT_VERSION" ] || RD5_FORMAT_VERSION="$version"
+    [ "$version" = "$RD5_FORMAT_VERSION" ] \
+      || die "brouter.de serves two formats at once ($RD5_FORMAT_VERSION, and $tile is $version); run again once its rebuild is through"
+  done
+  rm -f "$f"
+  log "rd5 format version $RD5_FORMAT_VERSION (from the tile headers)"
 }
 
 # Keeps latest.json on a format shipped apps can read. A snapshot in a new
@@ -388,8 +395,6 @@ guard_mode() {
 
 main() {
   guard_mode
-  detect_format_version
-  guard_format_change
   command -v gh >/dev/null || die "gh is not installed"
   command -v jq >/dev/null || die "jq is not installed"
   mkdir -p "$WORK_DIR"
@@ -409,6 +414,9 @@ main() {
   [ "$n" -gt 0 ] || die "FILTER='$FILTER' matched no tile in the index"
   total="$(awk -F'\t' '{s+=$2} END {print s+0}' "$WORK_DIR/selected.tsv")"
   log "$n tile(s) selected, $(human "$total") (filter='$FILTER')"
+
+  detect_format_version
+  guard_format_change
 
   # Sequential shard fill: shard 1 takes the first $SHARD_TILES tiles of the
   # sorted list, shard 2 the next, and so on, so a tile keeps its shard as the

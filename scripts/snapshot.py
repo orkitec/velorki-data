@@ -10,6 +10,7 @@ Called by scripts/promote-snapshot.sh; each subcommand does one thing.
     snapshot.py record  --pointer P [--pointer-dir rehearsal/]  (cwd: a checkout of main)
     snapshot.py promote --pointer P [--pointer-dir rehearsal/]  (cwd: a checkout of main)
     snapshot.py rd5-digest FILE...  (the content digest publish-tiles puts in manifests)
+    snapshot.py rd5-version FILE...  (the lookup version pair in the tile's header, e.g. 11.2)
     snapshot.py prune   --dir D --repo R --keep N [--tag-prefix rehearsal-] [--dry-run]
 
 Why it looks like this
@@ -146,6 +147,31 @@ def rd5_digest(path: str) -> str:
 def cmd_rd5_digest(args: argparse.Namespace) -> int:
     for path in args.files:
         print(f"{rd5_digest(path)}  {path}")
+    return 0
+
+
+def rd5_version(path: str) -> str:
+    """The lookup version pair an rd5 was built with, e.g. "11.2".
+
+    The header is 25 big-endian longs with a version in the top 16 bits of
+    each: the minor version in the second one, the major version in all the
+    others (WayLinker.compileFileIndex). The first 16 bytes are enough.
+    """
+    with open(path, "rb") as handle:
+        header = handle.read(16)
+    major, minor = int.from_bytes(header[0:2], "big"), int.from_bytes(header[8:10], "big")
+    if len(header) < 16 or not 1 <= major < 1000 or minor >= 1000:
+        raise ValueError(f"{path}: no rd5 version in the header ({header.hex() or 'empty'})")
+    return f"{major}.{minor}"
+
+
+def cmd_rd5_version(args: argparse.Namespace) -> int:
+    for path in args.files:
+        try:
+            print(f"{rd5_version(path)}  {path}")
+        except (OSError, ValueError) as error:
+            log(str(error))
+            return 1
     return 0
 
 
@@ -514,6 +540,10 @@ def main() -> int:
     rd5 = sub.add_parser("rd5-digest")
     rd5.add_argument("files", nargs="+")
     rd5.set_defaults(run_command=cmd_rd5_digest)
+
+    version = sub.add_parser("rd5-version")
+    version.add_argument("files", nargs="+")
+    version.set_defaults(run_command=cmd_rd5_version)
 
     prune = sub.add_parser("prune")
     prune.add_argument("--dir", required=True, help="directory holding main's pointer files")
