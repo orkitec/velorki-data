@@ -26,15 +26,8 @@
   "tileCount": 1142,
   "gazetteer": {
     "missingRegions": [
-      "africa/angola",
-      "africa/togo",
-      "asia/china/ningxia",
-      "australia-oceania/kiribati",
-      "europe/georgia",
-      "europe/netherlands/zuid-holland",
-      "europe/united-kingdom/england/cumbria",
-      "south-america/suriname"
+      "europe/united-kingdom/england/cumbria"
     ],
-    "updatedBy": "https://github.com/orkitec/velorki-data/actions/runs/51465724083"
+    "updatedBy": "https://github.com/orkitec/velorki-data/actions/runs/51469754137"
   }
 }
