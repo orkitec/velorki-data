@@ -119,6 +119,8 @@ if [ "$missing" != "0" ]; then
   record "$missing region(s) without gazetteers" || log "WARNING could not record the state"
   log "$TAG stays pending: $missing region(s) still missing (listed in pending.json)"
   echo "\`$TAG\` stays pending: $missing region(s) still missing (see \`gazetteer.missingRegions\` in pending.json). latest.json unchanged." >> "$SUMMARY"
+  # SOFT_MISSING: a retry for these regions follows (scripts/retry-gazetteer.sh).
+  [ "${SOFT_MISSING:-0}" = 1 ] && finish 0
   finish 1
 fi
 

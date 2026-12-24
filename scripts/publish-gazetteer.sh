@@ -509,7 +509,10 @@ log "done - $total_up uploaded, $total_skip unchanged, $n_orphan tile(s) without
 if [ -n "${failed_regions// /}" ]; then
   log "FAILED region(s): $failed_regions"
   log "fill the gap: dispatch publish-gazetteer with scope 'custom' and these regions (it merges with the published tiles)"
-  exit 1
+  # With a retry still to come (scripts/retry-gazetteer.sh) the gap alone does
+  # not fail the run; quarantined tiles below still do.
+  [ "${SOFT_MISSING:-0}" = 1 ] || exit 1
+  log "not failing for that: the workflow starts a run for these regions"
 fi
 if [ "$n_quarantined" != "0" ]; then
   log "FAILED $n_quarantined tile(s) quarantined (see the summary); published all the same"

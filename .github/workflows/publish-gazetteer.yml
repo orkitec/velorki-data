@@ -21,6 +21,12 @@ name: publish-gazetteer
 # "... [rehearsal]") runs the same flow over REHEARSAL_REGIONS into the
 # rehearsal-* snapshot in rehearsal/pending.json and promotes it to
 # rehearsal/latest.json. No app reads those; README.md, "Rehearsal".
+#
+# A run that leaves regions unbuilt starts itself again for those regions, up
+# to MAX_RETRIES times (the `retry` job, scripts/retry-gazetteer.sh): a runner
+# that cannot reach Geofabrik is the usual cause, and a new run gets new ones.
+
+run-name: publish-gazetteer${{ inputs.attempt && inputs.attempt != '0' && format(' (retry {0})', inputs.attempt) || '' }}
 
 on:
   workflow_dispatch:
@@ -47,6 +53,10 @@ on:
         description: "Rehearsal only: break this tile's parts (e.g. W10_N60) so it is quarantined and carried over."
         required: false
         default: ""
+      attempt:
+        description: "Set by the retry job: how many runs came before this one. Leave at 0."
+        required: false
+        default: "0"
   # The gazetteers describe the tiles of a snapshot, so they follow the snapshot:
   # publish-tiles runs monthly on the 1st and this starts when it finishes. The
   # scope is always the world here; a narrower run is a workflow_dispatch.
@@ -68,6 +78,8 @@ env:
   # What a rehearsal builds when no regions are given; publish-tiles is
   # rehearsed with the tiles they fall in: "W10_N60 E10_N35".
   REHEARSAL_REGIONS: europe/faroe-islands europe/malta
+  # How often a run with regions left unbuilt starts itself again.
+  MAX_RETRIES: "3"
 
 # Read-only for the plan and the build jobs; only `publish` touches the release.
 permissions:
@@ -89,6 +101,7 @@ jobs:
       rehearsal: ${{ steps.mode.outputs.rehearsal }}
       scope: ${{ steps.mode.outputs.state_scope }}
       merge_published: ${{ steps.mode.outputs.merge_published }}
+      soft_missing: ${{ steps.mode.outputs.soft_missing }}
       pointer_dir: ${{ steps.mode.outputs.pointer_dir }}
       break_tile: ${{ steps.snapshot.outputs.break_tile }}
     steps:
@@ -108,8 +121,10 @@ jobs:
           REHEARSAL: ${{ inputs.rehearsal }}
           SCOPE: ${{ inputs.scope }}
           REGIONS: ${{ inputs.regions }}
+          ATTEMPT: ${{ inputs.attempt || '0' }}
         run: |
           set -euo pipefail
+          case "$ATTEMPT" in ""|*[!0-9]*) echo "::error::attempt must be a number"; exit 1 ;; esac
           rehearsal=0
           if [ "$EVENT" = workflow_run ]; then
             case "$TITLE" in *" [rehearsal]") rehearsal=1 ;; esac
@@ -126,13 +141,18 @@ jobs:
             merge_published=0
             [ "$plan_scope" != custom ] || merge_published=1
           fi
-          echo "mode: rehearsal=$rehearsal plan=$plan_scope state=$state_scope pointers=${pointer_dir:-./}"
+          # While a retry is still to come, missing regions alone do not fail
+          # the run (scripts/retry-gazetteer.sh starts it). Never in a rehearsal.
+          soft_missing=0
+          if [ "$rehearsal" = 0 ] && [ "$ATTEMPT" -lt "$MAX_RETRIES" ]; then soft_missing=1; fi
+          echo "mode: rehearsal=$rehearsal plan=$plan_scope state=$state_scope pointers=${pointer_dir:-./} attempt=$ATTEMPT soft_missing=$soft_missing"
           {
             echo "rehearsal=$rehearsal"
             echo "plan_scope=$plan_scope"
             echo "state_scope=$state_scope"
             echo "regions=$regions"
             echo "merge_published=$merge_published"
+            echo "soft_missing=$soft_missing"
             echo "pointer_dir=$pointer_dir"
           } >> "$GITHUB_OUTPUT"
 
@@ -292,6 +312,8 @@ jobs:
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      finished: ${{ steps.result.outputs.finished }}
     steps:
       # No ref: a workflow_dispatch on a branch tests that branch's scripts;
       # a workflow_run lands on the default branch by itself.
@@ -331,7 +353,18 @@ jobs:
           # A planned region whose directory never arrived counts as missing.
           PLAN_MATRIX: ${{ needs.plan.outputs.matrix }}
           RESULT_FILE: ${{ runner.temp }}/gaz-result.json
+          SOFT_MISSING: ${{ needs.plan.outputs.soft_missing }}
         run: scripts/publish-gazetteer.sh
+
+      # For the retry job: without a result file nothing was recorded, and
+      # pending.json cannot say what is missing.
+      - name: Note whether publishing finished
+        id: result
+        if: always()
+        env:
+          RESULT_FILE: ${{ runner.temp }}/gaz-result.json
+        run: |
+          if [ -f "$RESULT_FILE" ]; then echo "finished=1"; else echo "finished=0"; fi >> "$GITHUB_OUTPUT"
 
       # always(): a run with missing regions fails the step above after
       # publishing, and its state still belongs in pending.json, so that a
@@ -352,4 +385,38 @@ jobs:
           # Snapshots kept besides those named by a pointer or keep-tags.txt.
           KEEP_RELEASES: "2"
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SOFT_MISSING: ${{ needs.plan.outputs.soft_missing }}
         run: scripts/promote-snapshot.sh
+
+  # Starts this workflow again for the regions still missing, or with the same
+  # inputs when the plan or the publishing itself died; fails once MAX_RETRIES
+  # are used up. scripts/retry-gazetteer.sh has the reasoning.
+  retry:
+    needs: [plan, build, publish]
+    if: ${{ !cancelled() && needs.plan.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    # The longest pause before a retry is an hour.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      # gh workflow run. A workflow_dispatch is the one event the run's own
+      # token may start.
+      actions: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Retry what is missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ github.ref_name }}
+          ATTEMPT: ${{ inputs.attempt || '0' }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          PUBLISH_FINISHED: ${{ needs.publish.outputs.finished || '1' }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          # A failed plan has no outputs: a rehearsal is told as plan tells it.
+          REHEARSAL: ${{ (inputs.rehearsal || endsWith(github.event.workflow_run.display_title, ' [rehearsal]')) && '1' || '0' }}
+          INPUT_SCOPE: ${{ inputs.scope }}
+          INPUT_REGIONS: ${{ inputs.regions }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: scripts/retry-gazetteer.sh

@@ -158,9 +158,17 @@ snapshot's date (`SOURCE_DATE_EPOCH`), so rebuilding unchanged extracts gives
 the same bytes. After each shard's manifest is uploaded it is read back and
 held to the assets: a size or sha256 that differs fails the run.
 
-A run with failed regions (or a build group lost whole) ends **failed** after
-publishing what it built, and its step summary lists them; so does
-`gazetteer.missingRegions` in `pending.json`. Fill the gap by dispatching the
+A run with failed regions (or a build group lost whole) publishes what it
+built and lists the rest in its step summary and in
+`gazetteer.missingRegions` in `pending.json`. Its `retry` job
+(`scripts/retry-gazetteer.sh`) then starts the workflow again for those
+regions, titled `publish-gazetteer (retry N)`: up to three times, 2, 20 and 60
+minutes apart, each on new runners, because the usual cause is a runner that
+cannot reach Geofabrik at all. A run whose plan job or publishing died is
+started again with the inputs it had. While a retry is still to come, missing
+regions alone leave the run green; the run after the third retry ends
+**failed**, and that is the one to look at. Rehearsals are not retried. By
+hand, the gap is filled by dispatching the
 workflow with scope `custom` and those region ids: a custom run merges each
 tile it touches with the `.gaz` already on the release (`MERGE_PUBLISHED=1`),
 so the rebuilt extract's rows join the tile instead of replacing it, and
